@@ -3,6 +3,11 @@
 Generated from git history on 2026-11-04. `git log` stays the source
 of truth; this file is the readable summary.
 
+## Unreleased
+
+- Add explicit DLL packaging and configurable fixed image base, with host header/import tests.
+- Preserve standalone-title packaging defaults; resident loading remains hardware-unverified.
+
 ## v0.1.0 — 2026-11-04
 
 - docs: README + protocol + deploy only; PRDs move to openpak/prds

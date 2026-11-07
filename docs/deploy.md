@@ -17,4 +17,11 @@ with `tools/elf2xex.py`; vulkan4xenon's Makefile does it that way. CMake project
 
 ## Testing
 
+For experimental resident-module bring-up, `tools/elf2xex.py --dll --image-base
+0x91000000` sets the XEX and PE DLL flags and packages an ELF linked at that exact
+base. Supply a module linker script and loader entry point; do not link the title's
+`xsdk_start`. This does not generate relocations or prove DashLaunch compatibility.
+The default title path and `0x82000000` base are unchanged. Host packaging checks:
+`python3 -m unittest discover -s tests -p test_elf2xex.py -v`.
+
 `build/xsdk_test.xex` runs every test in one title and writes a pass or fail line for each to `game:\xsdk_test.log`; each title's log is named after its `.xex`. Copy it to the console, launch it from the dashboard, and read the log. Xenia Canary serves for quick crash and smoke checks, but the console decides.

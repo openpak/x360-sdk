@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert a title ELF linked with src/xsdk.ld into an unencrypted, uncompressed XEX2."""
+"""Pack a fixed-address PowerPC ELF into an unencrypted, uncompressed title or DLL XEX2."""
 
 import argparse
 import hashlib
@@ -37,6 +37,7 @@ HEADER_SYSTEM_FLAGS = 0x00030000
 HEADER_EXECUTION_INFO = 0x00040006
 
 MODULE_TITLE = 0x00000001
+MODULE_DLL = 0x00000008
 SYSTEM_NO_FORCED_REBOOT = 0x00000001
 SYSTEM_HANDLE_GAMEPAD_DISCONNECT = 0x00000020
 REGION_ALL = 0xFFFFFFFF
@@ -53,6 +54,7 @@ HEADER_ALIGN_BYTES = 0x1000
 
 # xenia:third_party/pe/pe_image.h and the section flags at xenia:src/xenia/kernel/util/xex2_info.h:27-34
 PE_MACHINE_POWERPCBE = 0x01F2
+PE_DLL = 0x2000
 PE_EXECUTABLE_IMAGE = 0x0002
 PE_RELOCS_STRIPPED = 0x0001
 PE_32BIT_MACHINE = 0x0100
@@ -132,17 +134,17 @@ def section_type(section):
     return SECTION_READONLY
 
 
-def build_image(sections):
+def build_image(sections, image_base=IMAGE_BASE):
     loaded = [s for s in sections if s["flags"] & SHF_ALLOC and s["size"]]
     for section in loaded:
-        if section["address"] < IMAGE_BASE + PE_HEADER_BYTES:
+        if section["address"] < image_base + PE_HEADER_BYTES:
             fail(f"section {section['name']} overlaps the PE headers")
     end = max(s["address"] + s["size"] for s in loaded)
-    image = bytearray(align(end - IMAGE_BASE, PAGE_BYTES))
+    image = bytearray(align(end - image_base, PAGE_BYTES))
     page_types = [SECTION_READONLY] + [None] * (len(image) // PAGE_BYTES - 1)
 
     for section in loaded:
-        start = section["address"] - IMAGE_BASE
+        start = section["address"] - image_base
         image[start:start + len(section["data"])] = section["data"]
         first_page = start // PAGE_BYTES
         last_page = (start + section["size"] - 1) // PAGE_BYTES
@@ -159,17 +161,17 @@ def build_image(sections):
         else:
             runs.append({"type": kind, "first_page": page, "pages": 1})
     for run in runs:
-        start = IMAGE_BASE + run["first_page"] * PAGE_BYTES
+        start = image_base + run["first_page"] * PAGE_BYTES
         end = start + run["pages"] * PAGE_BYTES
         inside = [s for s in loaded if start <= s["address"] < end]
-        run["start"] = min(s["address"] for s in inside) - IMAGE_BASE if inside else None
-        run["end"] = max(s["address"] + s["size"] for s in inside) - IMAGE_BASE if inside else None
+        run["start"] = min(s["address"] for s in inside) - image_base if inside else None
+        run["end"] = max(s["address"] + s["size"] for s in inside) - image_base if inside else None
         run["initialized"] = sum(len(s["data"]) for s in inside)
         run["uninitialized"] = sum(s["size"] - len(s["data"]) for s in inside)
     return image, runs
 
 
-def read_imports(sections, image):
+def read_imports(sections, image, image_base=IMAGE_BASE):
     found = [s for s in sections if s["name"] == ".xsdk.imports"]
     if not found:
         return {}
@@ -186,7 +188,7 @@ def read_imports(sections, image):
             if entry["thunk"]:
                 addresses.append(entry["thunk"])
             for address in addresses:
-                word = struct.unpack_from(">I", image, address - IMAGE_BASE)[0]
+                word = struct.unpack_from(">I", image, address - image_base)[0]
                 if word & 0xFFFF != entry["ordinal"]:
                     fail(f"{name} ordinal {entry['ordinal']:#x}: record at {address:#010x} reads {word:#010x}")
     return dict(sorted(libraries.items()))
@@ -226,20 +228,20 @@ def align_bytes(data, alignment):
     return data + bytes(align(len(data), alignment) - len(data))
 
 
-def pe_headers(image, runs, entry, stack_bytes):
+def pe_headers(image, runs, entry, stack_bytes, image_base=IMAGE_BASE, dll=False):
     sections = [run for run in runs if run["start"] is not None]
     code = [run for run in sections if run["type"] == SECTION_CODE]
     data = [run for run in sections if run["type"] != SECTION_CODE]
     file_header = struct.pack("<HHIIIHH", PE_MACHINE_POWERPCBE, len(sections), 0, 0, 0, PE_OPTIONAL_HEADER_BYTES,
-        PE_EXECUTABLE_IMAGE | PE_RELOCS_STRIPPED | PE_32BIT_MACHINE)
+        PE_EXECUTABLE_IMAGE | PE_RELOCS_STRIPPED | PE_32BIT_MACHINE | (PE_DLL if dll else 0))
     optional = struct.pack("<HBBIIIIIII", PE_OPTIONAL_MAGIC, 0, 0,
         sum(run["initialized"] for run in code),
         sum(run["initialized"] for run in data),
         sum(run["uninitialized"] for run in sections),
-        entry - IMAGE_BASE,
+        entry - image_base,
         code[0]["start"] if code else 0,
         data[0]["start"] if data else 0,
-        IMAGE_BASE)
+        image_base)
     optional += struct.pack("<IIHHHHHHIIIIHHIIIIII", PE_HEADER_BYTES, PE_HEADER_BYTES, 0, 0, 0, 0, 0, 0, 0, len(image),
         PE_HEADER_BYTES, 0, PE_SUBSYSTEM_XBOX, 0, stack_bytes, stack_bytes, 0, 0, 0, 16)
     optional += bytes(16 * 8)
@@ -295,15 +297,18 @@ def build_xex(image, runs, entry, libraries, args):
 
     inline = {
         HEADER_ENTRY_POINT: entry,
-        HEADER_IMAGE_BASE_ADDRESS: IMAGE_BASE,
+        HEADER_IMAGE_BASE_ADDRESS: args.image_base,
         HEADER_DEFAULT_STACK_SIZE: args.stack_size,
-        HEADER_SYSTEM_FLAGS: SYSTEM_NO_FORCED_REBOOT | SYSTEM_HANDLE_GAMEPAD_DISCONNECT,
+        HEADER_SYSTEM_FLAGS: SYSTEM_NO_FORCED_REBOOT | (0 if args.dll else SYSTEM_HANDLE_GAMEPAD_DISCONNECT),
     }
     blocks = {
         HEADER_FILE_FORMAT_INFO: struct.pack(">IHHII", 16, ENCRYPTION_NONE, COMPRESSION_BASIC, len(image), 0),
-        HEADER_TLS_INFO: struct.pack(">IIII", TLS_SLOTS, 0, 0, 0),
-        HEADER_EXECUTION_INFO: struct.pack(">IIIIBBBBI", 0, 0, 0, args.title_id, 0, 0, 1, 1, 0),
     }
+    # The freestanding module has no title identity or title CRT/TLS allocation.
+    # These are optional headers (Xenia kernel/user_module.cc).
+    if not args.dll:
+        blocks[HEADER_TLS_INFO] = struct.pack(">IIII", TLS_SLOTS, 0, 0, 0)
+        blocks[HEADER_EXECUTION_INFO] = struct.pack(">IIIIBBBBI", 0, 0, 0, args.title_id, 0, 0, 1, 1, 0)
 
     header_count = len(inline) + len(blocks) + 1
     security_offset = align(0x18 + 8 * header_count, 8)
@@ -317,12 +322,13 @@ def build_xex(image, runs, entry, libraries, args):
 
     security = bytearray(SECURITY_INFO_BYTES)
     struct.pack_into(">II", security, 0, security_bytes, len(image))
-    struct.pack_into(">III20sI20s", security, 0x108, IMAGE_INFO_BYTES, 0, IMAGE_BASE, image_digest, len(libraries),
+    struct.pack_into(">III20sI20s", security, 0x108, IMAGE_INFO_BYTES, 0, args.image_base, image_digest, len(libraries),
         import_digest)
     struct.pack_into(">III", security, 0x178, REGION_ALL, MEDIA_ALL, len(descriptors) // PAGE_DESCRIPTOR_BYTES)
 
     header = bytearray(header_size)
-    struct.pack_into(">4sIIIII", header, 0, b"XEX2", MODULE_TITLE, header_size, 0, security_offset, header_count)
+    module_flags = MODULE_DLL if args.dll else MODULE_TITLE
+    struct.pack_into(">4sIIIII", header, 0, b"XEX2", module_flags, header_size, 0, security_offset, header_count)
     header[0x18:0x18 + len(table)] = table
     header[security_offset:security_offset + SECURITY_INFO_BYTES] = security
     header[security_offset + SECURITY_INFO_BYTES:security_offset + security_bytes] = descriptors
@@ -335,14 +341,14 @@ def build_xex(image, runs, entry, libraries, args):
     return bytes(header) + bytes(image)
 
 
-def patch_import_records(image, libraries):
+def patch_import_records(image, libraries, image_base=IMAGE_BASE):
     for index, imports in enumerate(libraries.values()):
         for entry in imports:
             records = [(entry["slot"], 0)]
             if entry["thunk"]:
                 records += [(entry["thunk"], RECORD_THUNK), (entry["thunk"] + 4, RECORD_THUNK_SECOND)]
             for address, kind in records:
-                struct.pack_into(">I", image, address - IMAGE_BASE, kind | index << 16 | entry["ordinal"])
+                struct.pack_into(">I", image, address - image_base, kind | index << 16 | entry["ordinal"])
 
 
 def main():
@@ -351,13 +357,21 @@ def main():
     parser.add_argument("xex", type=Path)
     parser.add_argument("--title-id", type=lambda text: int(text, 16), default=0x5853444B)
     parser.add_argument("--stack-size", type=lambda text: int(text, 0), default=1024 * 1024)
+    parser.add_argument("--dll", action="store_true", help="package a DLL entry point, not xsdk_start")
+    parser.add_argument("--image-base", type=lambda text: int(text, 0), default=IMAGE_BASE,
+                        help="must match the fixed base in the ELF linker script")
     args = parser.parse_args()
+    if not 0 <= args.image_base <= 0xFFFF0000 or args.image_base % PAGE_BYTES:
+        parser.error("image base must be a 64 KB aligned 32-bit address")
 
     entry, sections = read_elf(args.elf.read_bytes())
-    image, runs = build_image(sections)
-    libraries = read_imports(sections, image)
-    patch_import_records(image, libraries)
-    pe_headers(image, runs, entry, args.stack_size)
+    if not any(s["flags"] & SHF_EXECINSTR and s["address"] <= entry < s["address"] + s["size"]
+               for s in sections):
+        fail("entry point is outside executable sections")
+    image, runs = build_image(sections, args.image_base)
+    libraries = read_imports(sections, image, args.image_base)
+    patch_import_records(image, libraries, args.image_base)
+    pe_headers(image, runs, entry, args.stack_size, args.image_base, args.dll)
     args.xex.write_bytes(build_xex(image, runs, entry, libraries, args))
 
 
