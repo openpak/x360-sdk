@@ -38,6 +38,7 @@ HEADER_EXECUTION_INFO = 0x00040006
 
 MODULE_TITLE = 0x00000001
 MODULE_DLL = 0x00000008
+MODULE_EXPORTS_TO_TITLE = 0x00000002
 SYSTEM_NO_FORCED_REBOOT = 0x00000001
 SYSTEM_HANDLE_GAMEPAD_DISCONNECT = 0x00000020
 REGION_ALL = 0xFFFFFFFF
@@ -134,20 +135,20 @@ def section_type(section):
     return SECTION_READONLY
 
 
-def build_image(sections, image_base=IMAGE_BASE):
+def build_image(sections, image_base=IMAGE_BASE, page_bytes=PAGE_BYTES):
     loaded = [s for s in sections if s["flags"] & SHF_ALLOC and s["size"]]
     for section in loaded:
         if section["address"] < image_base + PE_HEADER_BYTES:
             fail(f"section {section['name']} overlaps the PE headers")
     end = max(s["address"] + s["size"] for s in loaded)
-    image = bytearray(align(end - image_base, PAGE_BYTES))
-    page_types = [SECTION_READONLY] + [None] * (len(image) // PAGE_BYTES - 1)
+    image = bytearray(align(end - image_base, page_bytes))
+    page_types = [SECTION_READONLY] + [None] * (len(image) // page_bytes - 1)
 
     for section in loaded:
         start = section["address"] - image_base
         image[start:start + len(section["data"])] = section["data"]
-        first_page = start // PAGE_BYTES
-        last_page = (start + section["size"] - 1) // PAGE_BYTES
+        first_page = start // page_bytes
+        last_page = (start + section["size"] - 1) // page_bytes
         for page in range(first_page, last_page + 1):
             if page_types[page] not in (None, section_type(section)):
                 fail(f"section {section['name']} shares a 64 KB page with a section of another type")
@@ -161,8 +162,8 @@ def build_image(sections, image_base=IMAGE_BASE):
         else:
             runs.append({"type": kind, "first_page": page, "pages": 1})
     for run in runs:
-        start = image_base + run["first_page"] * PAGE_BYTES
-        end = start + run["pages"] * PAGE_BYTES
+        start = image_base + run["first_page"] * page_bytes
+        end = start + run["pages"] * page_bytes
         inside = [s for s in loaded if start <= s["address"] < end]
         run["start"] = min(s["address"] for s in inside) - image_base if inside else None
         run["end"] = max(s["address"] + s["size"] for s in inside) - image_base if inside else None
@@ -262,7 +263,7 @@ def pe_headers(image, runs, entry, stack_bytes, image_base=IMAGE_BASE, dll=False
     image[0:len(headers)] = headers
 
 
-def page_descriptors(image, runs):
+def page_descriptors(image, runs, page_bytes=PAGE_BYTES):
     # One descriptor per page, as a working XDK-built title has (user's console files).
     page_types = [run["type"] for run in runs for _ in range(run["pages"])]
     # Each descriptor's digest covers the next page and its descriptor; the security info's digest covers the first.
@@ -271,7 +272,7 @@ def page_descriptors(image, runs):
     for page in reversed(range(len(page_types))):
         descriptor = struct.pack(">I", 1 << 4 | page_types[page]) + next_digest
         descriptors.append(descriptor)
-        next_digest = sha1(image[page * PAGE_BYTES:(page + 1) * PAGE_BYTES], descriptor)
+        next_digest = sha1(image[page * page_bytes:(page + 1) * page_bytes], descriptor)
     descriptors.reverse()
     return b"".join(descriptors), next_digest
 
@@ -292,8 +293,11 @@ def optional_header_table(inline, blocks, data_offset, placed):
 
 
 def build_xex(image, runs, entry, libraries, args):
+    omit_system_flags = getattr(args, "omit_dll_system_flags", False)
+    if omit_system_flags and not args.dll:
+        fail("--omit-dll-system-flags requires --dll")
     imports, import_digest = import_libraries_header(libraries)
-    descriptors, image_digest = page_descriptors(image, runs)
+    descriptors, image_digest = page_descriptors(image, runs, 0x1000 if args.dll else PAGE_BYTES)
 
     inline = {
         HEADER_ENTRY_POINT: entry,
@@ -301,6 +305,10 @@ def build_xex(image, runs, entry, libraries, args):
         HEADER_DEFAULT_STACK_SIZE: args.stack_size,
         HEADER_SYSTEM_FLAGS: SYSTEM_NO_FORCED_REBOOT | (0 if args.dll else SYSTEM_HANDLE_GAMEPAD_DISCONNECT),
     }
+    # Experimental sysdll control: retain the default until hardware validates
+    # cross-title lifetime. JRPC2/Xbdm omit this optional header.
+    if omit_system_flags:
+        del inline[HEADER_SYSTEM_FLAGS]
     blocks = {
         HEADER_FILE_FORMAT_INFO: struct.pack(">IHHII", 16, ENCRYPTION_NONE, COMPRESSION_BASIC, len(image), 0),
     }
@@ -322,12 +330,12 @@ def build_xex(image, runs, entry, libraries, args):
 
     security = bytearray(SECURITY_INFO_BYTES)
     struct.pack_into(">II", security, 0, security_bytes, len(image))
-    struct.pack_into(">III20sI20s", security, 0x108, IMAGE_INFO_BYTES, 0, args.image_base, image_digest, len(libraries),
+    struct.pack_into(">III20sI20s", security, 0x108, IMAGE_INFO_BYTES, 0x10000000 if args.dll else 0, args.image_base, image_digest, len(libraries),
         import_digest)
     struct.pack_into(">III", security, 0x178, REGION_ALL, MEDIA_ALL, len(descriptors) // PAGE_DESCRIPTOR_BYTES)
 
     header = bytearray(header_size)
-    module_flags = MODULE_DLL if args.dll else MODULE_TITLE
+    module_flags = MODULE_DLL | MODULE_EXPORTS_TO_TITLE if args.dll else MODULE_TITLE
     struct.pack_into(">4sIIIII", header, 0, b"XEX2", module_flags, header_size, 0, security_offset, header_count)
     header[0x18:0x18 + len(table)] = table
     header[security_offset:security_offset + SECURITY_INFO_BYTES] = security
@@ -358,6 +366,8 @@ def main():
     parser.add_argument("--title-id", type=lambda text: int(text, 16), default=0x5853444B)
     parser.add_argument("--stack-size", type=lambda text: int(text, 0), default=1024 * 1024)
     parser.add_argument("--dll", action="store_true", help="package a DLL entry point, not xsdk_start")
+    parser.add_argument("--omit-dll-system-flags", action="store_true",
+                        help="experimental DLL control: omit the title-style SystemFlags header")
     parser.add_argument("--image-base", type=lambda text: int(text, 0), default=IMAGE_BASE,
                         help="must match the fixed base in the ELF linker script")
     args = parser.parse_args()
@@ -368,7 +378,7 @@ def main():
     if not any(s["flags"] & SHF_EXECINSTR and s["address"] <= entry < s["address"] + s["size"]
                for s in sections):
         fail("entry point is outside executable sections")
-    image, runs = build_image(sections, args.image_base)
+    image, runs = build_image(sections, args.image_base, 0x1000 if args.dll else PAGE_BYTES)
     libraries = read_imports(sections, image, args.image_base)
     patch_import_records(image, libraries, args.image_base)
     pe_headers(image, runs, entry, args.stack_size, args.image_base, args.dll)
